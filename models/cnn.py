@@ -5,15 +5,25 @@ import tensorflow as tf
 from tensorflow.keras import Input, Sequential, Model
 from tensorflow.keras.optimizers import Adam
 from tensorflow.keras.applications import MobileNetV2, mobilenet_v2
-from tensorflow.keras.layers import GlobalAveragePooling2D, Dense, Dropout
+from tensorflow.keras.layers import Dense, Dropout
 from tensorflow.keras.layers.experimental.preprocessing import RandomFlip, RandomRotation
 from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint
-import kerastuner as kt
+try:
+	import keras_tuner as kt
+except ImportError:
+	import kerastuner as kt
+
+from utils.logging_config import get_logger
+
+logger = get_logger(__name__)
 
 class ConvNN(kt.HyperModel):
 	def __init__(self,batch_size=32, nb_labels=2, epochs=50, weights=None):
 		self.batch_size = batch_size
-		print(self.batch_size)
+		logger.info(
+			"Initialized ConvNN model configuration",
+			extra={"event_name": "model_init", "batch_size": self.batch_size, "nb_labels": nb_labels, "epochs": epochs},
+		)
 		self.nb_labels = nb_labels
 		self.epochs = epochs
 		self.weights = weights
@@ -28,18 +38,12 @@ class ConvNN(kt.HyperModel):
 							RandomFlip('vertical'),
   							RandomRotation(0.2),
 							])
-		#rescale the input value to this model expected pixel values in [-1, 1]
-		preprocessed_inputs = mobilenet_v2.preprocess_input(inputs)
 		# use pretrained MobileNet V2 
 		base_model = MobileNetV2(input_shape=self.input_shape,
 											   include_top=False,
 											   pooling='avg',
 											   weights='imagenet')
-		# freeze the convolution base
 		base_model.trainable = True
-		
-		# get the prediction layer
-		prediction_layer = Dense(self.nb_labels)
 
 		# build the model
 		x = data_augmentation(inputs)
@@ -47,12 +51,9 @@ class ConvNN(kt.HyperModel):
 		x = base_model(x, training=False)
 		x = Dense(units=units)(x)
 		x = Dropout(dropout_rate)(x)
-		# x = Dense(256, activation='relu', name='hidden_layer')(x)
-		# x = Dropout(0.5)(x)
 		outputs = Dense(self.nb_labels, activation='sigmoid', name='outputs')(x)
 		model = Model(inputs, outputs)
-		print(model.summary())
-	
+
 		# Define the optimizer learning rate as a hyperparameter.
 		adam = Adam(lr=lr, beta_1=0.9, beta_2=0.999, epsilon=1e-08)
 		model.compile(loss=WeightedMacroSoftF1(self.weights),
@@ -81,58 +82,73 @@ class ConvNN(kt.HyperModel):
 						callbacks=[early_stop,checkpointer], verbose=2)
 	
 	def load_trained_weights(self, filename):
+		if not os.path.isfile(filename):
+			raise FileNotFoundError(f"Model weights file not found: {filename}")
 		self.model.load_weights(filename)
-		print ('Loading pre-trained weights from %s.' %filename)
+		logger.info(
+			"Loaded pre-trained model weights",
+			extra={"event_name": "weights_loaded", "weights_path": filename},
+		)
 		return self
 
 	def evaluate(self, X, y, feature_names, save_dir):
-		y_pred = self.model.predict(X, verbose=0)
+		y_pred = self.model.predict(X, batch_size=self.batch_size, verbose=0)
 		# post processing
 		y_pred = self.post_process_pred(y_pred)
 		tp, fp, fn, f1, shape_acc, ori_acc, avg_shape_f1, avg_ori_f1, avg_total_f1 = self.calculate_f1(y, y_pred)
 		results = self.write_metrics_to_json(tp, fp, fn, f1, shape_acc, ori_acc, avg_shape_f1,
 									 avg_ori_f1, avg_total_f1, feature_names, save_dir)
-		print(results)
+		logger.info(
+			"Completed model evaluation",
+			extra={"event_name": "evaluation_complete", "metrics": results},
+		)
+		return results
 
 	def predict(self, X, img_names, feature_names, save_dir):
-		y_pred = self.model.predict(X, verbose=0)
+		y_pred = self.model.predict(X, batch_size=self.batch_size, verbose=0)
 		y_pred = self.post_process_pred(y_pred)
 		pred = self.get_shape_orientation(y_pred, feature_names)
 		self.write_preds_to_json(img_names, pred, save_dir)
 
 	def write_preds_to_json(self, img_names, shapes_and_orientations, save_dir):
-		# Combine the two arrays into a list of tuples
+		os.makedirs(save_dir, exist_ok=True)
 		data = []
 		for img_name, shape_and_orientation in zip(img_names, shapes_and_orientations):
 			shape, orientation = shape_and_orientation
 			data.append({'img_names': img_name, 'shape': shape, 'orientation': orientation})
 
-		# Write the list of tuples as a JSON object to a file
-		with open(os.path.join(save_dir,'predictions.json'), 'w') as outfile:
+		output_path = os.path.join(save_dir, 'predictions.json')
+		with open(output_path, 'w', encoding='utf-8') as outfile:
 			json.dump(data, outfile)
-		
+		logger.info(
+			"Wrote predictions to JSON",
+			extra={"event_name": "predictions_saved", "output_path": output_path, "count": len(data)},
+		)
 
 	def write_metrics_to_json(self, tp, fp, fn, f1, shape_acc, ori_acc,
 								avg_shape_f1, avg_ori_f1, avg_total_f1, feature_names, save_dir):
+		os.makedirs(save_dir, exist_ok=True)
 		# Create a dictionary to store the results
 		results = {
 			'metrics': feature_names,
 			'TP': [int(value) for value in tp],
 			'fp': [int(value) for value in fp],
 			'fn': [int(value) for value in fn],
-			'f1': [round(value, 2) for value in f1],
-			'shape acc': round(shape_acc, 2),
-			'ori acc':  round(ori_acc, 2),
-			'average shape f1': round(avg_shape_f1,2),
-			'average ori f1': round(avg_ori_f1,2),
-			'average total': round(avg_total_f1,2)
+			'f1': [float(round(value, 2)) for value in f1],
+			'shape acc': float(round(shape_acc, 2)),
+			'ori acc':  float(round(ori_acc, 2)),
+			'average shape f1': float(round(avg_shape_f1, 2)),
+			'average ori f1': float(round(avg_ori_f1, 2)),
+			'average total': float(round(avg_total_f1, 2))
 		}
-		#Write the results to a JSON file
-		with open(os.path.join(save_dir, 'eval_metric_results.json'), 'w') as f:
+		output_path = os.path.join(save_dir, 'eval_metric_results.json')
+		with open(output_path, 'w', encoding='utf-8') as f:
 			json.dump(results, f, indent=4)
 		return results
 
 	def calculate_f1(self, y, y_pred):
+		if len(y) == 0:
+			raise ValueError("Cannot calculate metrics on empty ground-truth array.")
 		tp = np.sum(y_pred * y, axis=0)
 		fp = np.sum(y_pred * (1 - y), axis=0)
 		fn = np.sum((1 - y_pred) * y, axis=0)
@@ -146,13 +162,12 @@ class ConvNN(kt.HyperModel):
 
 	#predict post process
 	def post_process_pred(self, y_pred):
-		# Find the largest element in the shape feature and make it to 1
-		max_shape_value = np.max(y_pred[:,:3],axis=1, keepdims=True)
-		y_shape_feature = np.where(y_pred[:,:3] == max_shape_value, 1, 0).astype(np.int8)
-		# Find the largest element in the ori feature
-		max_ori_value = np.max(y_pred[:,-2:],axis=1, keepdims=True)
-		y_ori_feature = np.where(y_pred[:,-2:] == max_ori_value, 1, 0).astype(np.int8)
-		# Concatenate the two arrays along axis 1 to get the final predict
+		# Select exactly one winning class for shape (:3) and orientation (-2:) to handle ties safely
+		n_samples = y_pred.shape[0]
+		y_shape_feature = np.zeros((n_samples, 3), dtype=np.int8)
+		y_shape_feature[np.arange(n_samples), np.argmax(y_pred[:, :3], axis=1)] = 1
+		y_ori_feature = np.zeros((n_samples, 2), dtype=np.int8)
+		y_ori_feature[np.arange(n_samples), np.argmax(y_pred[:, -2:], axis=1)] = 1
 		y_pred = np.concatenate([y_shape_feature, y_ori_feature], axis=1)
 		return y_pred
 

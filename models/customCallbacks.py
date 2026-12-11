@@ -1,5 +1,11 @@
-from tensorflow.keras.callbacks import *
-import numpy as np 
+import warnings
+import numpy as np
+from tensorflow.keras.callbacks import Callback
+
+from utils.logging_config import get_logger
+
+logger = get_logger(__name__)
+
 
 class MyEarlyStopping(Callback):
     """Stop training when a monitored quantity has stopped improving.
@@ -10,7 +16,7 @@ class MyEarlyStopping(Callback):
             change of less than min_delta, will count as no
             improvement.
         patience: number of epochs with no improvement
-            after which training will be stopped.
+            after which training will stop.
         verbose: verbosity mode.
         mode: one of {auto, min, max}. In `min` mode,
             training will stop when the quantity
@@ -21,23 +27,27 @@ class MyEarlyStopping(Callback):
             from the name of the monitored quantity.
     """
 
-    def __init__(self, monitor=['val_loss','loss'],
+    def __init__(self, monitor=('val_loss', 'loss'),
                  min_delta=0, patience=10, verbose=0, mode='auto'):
         super(MyEarlyStopping, self).__init__()
 
-        self.monitor = '_'.join(monitor)
-        self.mymonitor = monitor
+        self.mymonitor = list(monitor)
+        if len(self.mymonitor) < 2:
+            raise ValueError("monitor must contain at least two metric names")
+        self.monitor = '_'.join(self.mymonitor)
         self.patience = patience
         self.verbose = verbose
         self.min_delta = min_delta
         self.wait = 0
         self.stopped_epoch = 0
+        self.mode = mode
 
         if mode not in ['auto', 'min', 'max']:
             warnings.warn('EarlyStopping mode %s is unknown, '
-                          'fallback to auto mode.' % (self.mode),
+                          'fallback to auto mode.' % (self.mode,),
                           RuntimeWarning)
             mode = 'auto'
+            self.mode = mode
 
         if mode == 'min':
             self.monitor_op = np.less
@@ -58,16 +68,21 @@ class MyEarlyStopping(Callback):
         # Allow instances to be re-used
         self.wait = 0
         self.stopped_epoch = 0
-        self.best = np.Inf if self.monitor_op == np.less else -np.Inf
+        self.best = np.inf if self.monitor_op == np.less else -np.inf
 
     def on_epoch_end(self, epoch, logs=None):
-        current = logs.get(self.mymonitor[0]) + 1.0*logs.get(self.mymonitor[1])
-        if current is None:
+        logs = logs or {}
+        first = logs.get(self.mymonitor[0])
+        second = logs.get(self.mymonitor[1])
+        if first is None or second is None:
             warnings.warn(
                 'Early stopping conditioned on metric `%s` '
                 'which is not available. Available metrics are: %s' %
                 (self.monitor, ','.join(list(logs.keys()))), RuntimeWarning
             )
+            return
+
+        current = first + 1.0 * second
 
         if current < 1e-3:
             self.stopped_epoch = epoch
@@ -84,4 +99,7 @@ class MyEarlyStopping(Callback):
 
     def on_train_end(self, logs=None):
         if self.stopped_epoch > 0 and self.verbose > 0:
-            print('Epoch %05d: early stopping' % (self.stopped_epoch))
+            logger.info(
+                "Early stopping triggered",
+                extra={"event_name": "early_stopping", "stopped_epoch": self.stopped_epoch},
+            )
